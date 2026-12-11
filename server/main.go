@@ -125,6 +125,14 @@ func main() {
 	if err := statsService.BackfillFromLogsIfEmpty(context.Background()); err != nil {
 		slogLogger.Error("stats backfill failed", "err", err)
 	}
+	// One-time UTC -> Beijing rebuild of request_stats (guarded by a
+	// settings flag inside MigrateStatsToShanghai): buckets written by
+	// the old binary are UTC, new buckets are Beijing time.
+	if rebuilt, err := statsService.MigrateStatsToShanghai(context.Background(), settingsService); err != nil {
+		slogLogger.Error("stats timezone migration failed", "err", err)
+	} else if rebuilt {
+		slogLogger.Info("rebuilt request_stats in Asia/Shanghai")
+	}
 
 	tavilyProxy := services.NewTavilyProxy(cfg.TavilyBaseURL, cfg.UpstreamTimeout, keyService, logService, statsService, slogLogger).
 		WithSettings(settingsService).

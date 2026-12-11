@@ -436,6 +436,7 @@ type ProxyTokenItem = {
   used_total: number;
   used_period: number;
   used_today: number;
+  used_month: number;
   expires_at: string | null;
   is_active: boolean;
   is_legacy: boolean;
@@ -900,10 +901,10 @@ const proxyTokenColumns: DataTableColumns<ProxyTokenItem> = [
     render: (row) => String(row.used_today),
   },
   {
-    title: () => t("settings.proxyTokens.table.usedPeriod"),
-    key: "used_period",
+    title: () => t("settings.proxyTokens.table.usedMonth"),
+    key: "used_month",
     align: "center",
-    render: (row) => String(row.used_period),
+    render: (row) => String(row.used_month),
   },
   {
     title: () => t("settings.proxyTokens.table.usedTotal"),

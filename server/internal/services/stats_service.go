@@ -12,12 +12,37 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// statsLocation is the timezone all request statistics are reported
+// in: Beijing time. The VPS runs on UTC and the chart was 8 hours
+// behind; pool-key monthly reset (jobs/monthly_reset.go) intentionally
+// stays on UTC because Tavily billing months are UTC, and proxy-token
+// day/month rollover already uses Asia/Shanghai.
+func statsLocation() *time.Location {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		// Minimal environments may lack tzdata; Asia/Shanghai is
+		// UTC+8 with no daylight saving, so a fixed zone is
+		// equivalent. Same fallback as ProxyTokenService.
+		loc = time.FixedZone("CST", 8*3600)
+	}
+	return loc
+}
+
 type StatsService struct {
-	db *gorm.DB
+	db    *gorm.DB
+	loc   *time.Location
+	nowFn func() time.Time
 }
 
 func NewStatsService(db *gorm.DB) *StatsService {
-	return &StatsService{db: db}
+	return &StatsService{db: db, loc: statsLocation(), nowFn: time.Now}
+}
+
+func (s *StatsService) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
 }
 
 type Stats struct {
@@ -67,7 +92,7 @@ func (s *StatsService) Get(ctx context.Context) (Stats, error) {
 	totalQuota = a.TotalQuota
 	totalUsed = a.TotalUsed
 
-	now := time.Now()
+	now := s.now().In(s.loc)
 	todayBucket := now.Format("2006-01-02")
 	var todayRequests int64
 	{
@@ -98,7 +123,7 @@ func (s *StatsService) Get(ctx context.Context) (Stats, error) {
 }
 
 func (s *StatsService) TimeSeries(ctx context.Context, granularity string) (TimeSeries, error) {
-	now := time.Now()
+	now := s.now().In(s.loc)
 
 	var (
 		start       time.Time
@@ -191,10 +216,13 @@ func (s *StatsService) bucketCountsFromStats(ctx context.Context, granularity, e
 }
 
 func (s *StatsService) RecordRequest(ctx context.Context, endpoint string, occurredAt time.Time) error {
-	loc := occurredAt.Location()
-	hour := time.Date(occurredAt.Year(), occurredAt.Month(), occurredAt.Day(), occurredAt.Hour(), 0, 0, 0, loc)
-	day := time.Date(occurredAt.Year(), occurredAt.Month(), occurredAt.Day(), 0, 0, 0, 0, loc)
-	month := time.Date(occurredAt.Year(), occurredAt.Month(), 1, 0, 0, 0, 0, loc)
+	// Bucket in Beijing time, not in the server's local timezone
+	// (UTC on the VPS): the instant is the same, only the wall-clock
+	// bucket changes.
+	t := occurredAt.In(s.loc)
+	hour := time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), 0, 0, 0, s.loc)
+	day := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, s.loc)
+	month := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, s.loc)
 
 	updatedAt := time.Now()
 
@@ -240,36 +268,39 @@ func (s *StatsService) upsertIncrement(ctx context.Context, granularity, bucket,
 	}).Create(&stat).Error
 }
 
-func (s *StatsService) BackfillFromLogsIfEmpty(ctx context.Context) error {
-	var existing int64
-	if err := s.db.WithContext(ctx).Model(&models.RequestStat{}).Count(&existing).Error; err != nil {
-		return err
-	}
-	if existing > 0 {
-		return nil
-	}
-
-	type row struct {
-		Bucket string `gorm:"column:bucket"`
-		Count  int64  `gorm:"column:count"`
-	}
-
-	type spec struct {
+// backfillSpecs aggregates request_logs into request_stats buckets.
+// created_at is stored as a UTC instant (with a +00:00 offset), so the
+// buckets are shifted by +8 hours into Beijing time instead of using
+// SQLite's 'localtime' modifier, which follows the server timezone
+// (UTC on the VPS) and put every bucket 8 hours behind Beijing.
+func backfillSpecs() []struct {
+	granularity string
+	expr        string
+} {
+	return []struct {
 		granularity string
 		expr        string
+	}{
+		{granularity: "hour", expr: "strftime('%Y-%m-%d %H:00', created_at, '+8 hours')"},
+		{granularity: "day", expr: "strftime('%Y-%m-%d', created_at, '+8 hours')"},
+		{granularity: "month", expr: "strftime('%Y-%m', created_at, '+8 hours')"},
 	}
+}
 
-	specs := []spec{
-		{granularity: "hour", expr: "strftime('%Y-%m-%d %H:00', created_at, 'localtime')"},
-		{granularity: "day", expr: "strftime('%Y-%m-%d', created_at, 'localtime')"},
-		{granularity: "month", expr: "strftime('%Y-%m', created_at, 'localtime')"},
-	}
+type backfillRow struct {
+	Bucket string `gorm:"column:bucket"`
+	Count  int64  `gorm:"column:count"`
+}
 
-	updatedAt := time.Now()
-
-	for _, sp := range specs {
-		var allRows []row
-		if err := s.db.WithContext(ctx).
+// buildStatsFromLogs inserts one request_stats row per (granularity,
+// bucket, endpoint) aggregated from request_logs. It assumes the
+// caller cleared the table (RebuildFromLogs) or it is empty
+// (BackfillFromLogsIfEmpty); call it inside a transaction when the
+// rebuild must be atomic.
+func (s *StatsService) buildStatsFromLogs(ctx context.Context, tx *gorm.DB, updatedAt time.Time) error {
+	for _, sp := range backfillSpecs() {
+		var allRows []backfillRow
+		if err := tx.WithContext(ctx).
 			Model(&models.RequestLog{}).
 			Select(sp.expr + " as bucket, COUNT(*) as count").
 			Group("bucket").
@@ -278,8 +309,8 @@ func (s *StatsService) BackfillFromLogsIfEmpty(ctx context.Context) error {
 			return err
 		}
 
-		var searchRows []row
-		if err := s.db.WithContext(ctx).
+		var searchRows []backfillRow
+		if err := tx.WithContext(ctx).
 			Model(&models.RequestLog{}).
 			Select(sp.expr+" as bucket, COUNT(*) as count").
 			Where("endpoint = ?", "/search").
@@ -289,38 +320,90 @@ func (s *StatsService) BackfillFromLogsIfEmpty(ctx context.Context) error {
 			return err
 		}
 
-		if len(allRows) > 0 {
-			stats := make([]models.RequestStat, 0, len(allRows))
-			for _, r := range allRows {
+		for _, endpointRows := range []struct {
+			endpoint string
+			rows     []backfillRow
+		}{
+			{endpoint: "", rows: allRows},
+			{endpoint: "/search", rows: searchRows},
+		} {
+			if len(endpointRows.rows) == 0 {
+				continue
+			}
+			stats := make([]models.RequestStat, 0, len(endpointRows.rows))
+			for _, r := range endpointRows.rows {
 				stats = append(stats, models.RequestStat{
 					Granularity: sp.granularity,
 					Bucket:      r.Bucket,
-					Endpoint:    "",
+					Endpoint:    endpointRows.endpoint,
 					Count:       r.Count,
 					UpdatedAt:   updatedAt,
 				})
 			}
-			if err := s.db.WithContext(ctx).CreateInBatches(stats, 500).Error; err != nil {
-				return err
-			}
-		}
-
-		if len(searchRows) > 0 {
-			stats := make([]models.RequestStat, 0, len(searchRows))
-			for _, r := range searchRows {
-				stats = append(stats, models.RequestStat{
-					Granularity: sp.granularity,
-					Bucket:      r.Bucket,
-					Endpoint:    "/search",
-					Count:       r.Count,
-					UpdatedAt:   updatedAt,
-				})
-			}
-			if err := s.db.WithContext(ctx).CreateInBatches(stats, 500).Error; err != nil {
+			if err := tx.WithContext(ctx).CreateInBatches(stats, 500).Error; err != nil {
 				return err
 			}
 		}
 	}
-
 	return nil
+}
+
+func (s *StatsService) BackfillFromLogsIfEmpty(ctx context.Context) error {
+	var existing int64
+	if err := s.db.WithContext(ctx).Model(&models.RequestStat{}).Count(&existing).Error; err != nil {
+		return err
+	}
+	if existing > 0 {
+		return nil
+	}
+	return s.buildStatsFromLogs(ctx, s.db, s.now())
+}
+
+// RebuildFromLogs deletes every request_stats row and rebuilds the
+// hour/day/month buckets from request_logs in Beijing time. It returns
+// the number of request_log rows the rebuild was based on.
+func (s *StatsService) RebuildFromLogs(ctx context.Context) (int64, error) {
+	var logCount int64
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.WithContext(ctx).Model(&models.RequestLog{}).Count(&logCount).Error; err != nil {
+			return err
+		}
+		if err := tx.WithContext(ctx).Where("1 = 1").Delete(&models.RequestStat{}).Error; err != nil {
+			return err
+		}
+		return s.buildStatsFromLogs(ctx, tx, s.now())
+	})
+	if err != nil {
+		return 0, err
+	}
+	return logCount, nil
+}
+
+// statsTZMigratedSettingKey marks the one-time UTC -> Beijing rebuild
+// of request_stats as done, so a restart does not rebuild it again.
+const statsTZMigratedSettingKey = "stats_tz_migrated_v1"
+
+// MigrateStatsToShanghai rebuilds request_stats from request_logs in
+// Beijing time exactly once (guarded by a settings flag). Buckets
+// written by the old binary are UTC; without this the chart would stay
+// 8 hours behind for all history written before the fix, while new
+// buckets would be Beijing time. Returns true when it rebuilt.
+func (s *StatsService) MigrateStatsToShanghai(ctx context.Context, settings *SettingsService) (bool, error) {
+	if settings == nil {
+		return false, nil
+	}
+	_, ok, err := settings.Get(ctx, statsTZMigratedSettingKey)
+	if err != nil {
+		return false, err
+	}
+	if ok {
+		return false, nil
+	}
+	if _, err := s.RebuildFromLogs(ctx); err != nil {
+		return false, err
+	}
+	if err := settings.Set(ctx, statsTZMigratedSettingKey, "1"); err != nil {
+		return false, err
+	}
+	return true, nil
 }
