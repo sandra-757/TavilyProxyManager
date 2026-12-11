@@ -100,6 +100,12 @@ func main() {
 	}
 
 	settingsService := services.NewSettingsService(database)
+	proxyTokenService := services.NewProxyTokenService(database, slogLogger).WithCipher(cipher).WithMaster(masterKeyService)
+	if migrated, err := proxyTokenService.MigrateLegacy(context.Background()); err != nil {
+		slogLogger.Error("legacy proxy token migration failed", "err", err)
+	} else if migrated {
+		slogLogger.Info("migrated legacy proxy key into proxy_tokens")
+	}
 	keyService := services.NewKeyService(database, slogLogger).WithCipher(cipher)
 
 	if migrated, err := keyService.EncryptAllPlaintext(context.Background()); err != nil {
@@ -117,6 +123,7 @@ func main() {
 
 	tavilyProxy := services.NewTavilyProxy(cfg.TavilyBaseURL, cfg.UpstreamTimeout, keyService, logService, statsService, slogLogger).
 		WithSettings(settingsService).
+		WithProxyTokens(proxyTokenService).
 		WithMaxResponseBodyBytes(cfg.MaxResponseBodyBytes).
 		WithMaxAttempts(cfg.ProxyMaxAttempts)
 	cacheService := services.NewCacheService(database, slogLogger)
@@ -127,20 +134,21 @@ func main() {
 	authLimiter := services.DefaultAuthLimiter()
 
 	srv := httpserver.New(httpserver.Dependencies{
-		AuthLimiter:      authLimiter,
-		Database:         database,
-		Config:           cfg,
-		EmbeddedPublic:   embeddedPublic,
-		MasterKeyService: masterKeyService,
-		SettingsService:  settingsService,
-		KeyService:       keyService,
-		QuotaSyncService: quotaSyncService,
-		QuotaSyncJob:     quotaSyncJob,
-		LogService:       logService,
-		StatsService:     statsService,
-		CacheService:     cacheService,
-		TavilyProxy:      tavilyProxy,
-		Logger:           slogLogger,
+		AuthLimiter:       authLimiter,
+		Database:          database,
+		Config:            cfg,
+		EmbeddedPublic:    embeddedPublic,
+		MasterKeyService:  masterKeyService,
+		ProxyTokenService: proxyTokenService,
+		SettingsService:   settingsService,
+		KeyService:        keyService,
+		QuotaSyncService:  quotaSyncService,
+		QuotaSyncJob:      quotaSyncJob,
+		LogService:        logService,
+		StatsService:      statsService,
+		CacheService:      cacheService,
+		TavilyProxy:       tavilyProxy,
+		Logger:            slogLogger,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -41,6 +41,30 @@ type RequestStat struct {
 	UpdatedAt   time.Time `gorm:"index" json:"updated_at"`
 }
 
+// ProxyToken is one client-facing proxy credential. Unlike the single
+// legacy proxy key, each token carries its own request quota, usage
+// counters (today / current period / total, Asia/Shanghai calendar),
+// optional expiry and a monthly-refresh switch. The token value itself
+// is stored encrypted at rest (same secretbox cipher as API keys) and
+// is never returned in full except once, at creation/reset time.
+type ProxyToken struct {
+	ID             uint       `gorm:"primaryKey" json:"id"`
+	Token          string     `gorm:"not null" json:"-"`
+	Name           string     `gorm:"not null" json:"name"`
+	QuotaLimit     int        `gorm:"not null;default:0" json:"quota_limit"`
+	MonthlyRefresh bool       `gorm:"not null;default:false" json:"monthly_refresh"`
+	UsedTotal      int        `gorm:"not null;default:0" json:"used_total"`
+	UsedPeriod     int        `gorm:"not null;default:0" json:"used_period"`
+	UsedToday      int        `gorm:"not null;default:0" json:"used_today"`
+	PeriodKey      string     `gorm:"not null;default:''" json:"period_key"`
+	TodayKey       string     `gorm:"not null;default:''" json:"today_key"`
+	ExpiresAt      *time.Time `json:"expires_at"`
+	IsActive       bool       `gorm:"not null;default:true" json:"is_active"`
+	IsLegacy       bool       `gorm:"not null;default:false" json:"is_legacy"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
 type Setting struct {
 	Key       string    `gorm:"primaryKey" json:"key"`
 	Value     string    `gorm:"not null" json:"value"`

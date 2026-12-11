@@ -41,7 +41,7 @@ func Open(path string) (*gorm.DB, error) {
 		}
 	}
 
-	if err := database.AutoMigrate(&models.APIKey{}, &models.RequestLog{}, &models.RequestStat{}, &models.Setting{}, &models.SearchCache{}); err != nil {
+	if err := database.AutoMigrate(&models.APIKey{}, &models.RequestLog{}, &models.RequestStat{}, &models.Setting{}, &models.SearchCache{}, &models.ProxyToken{}); err != nil {
 		return nil, err
 	}
 	return database, nil

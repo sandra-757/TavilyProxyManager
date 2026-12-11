@@ -34,6 +34,7 @@ func NewRouter(deps Dependencies) http.Handler {
 
 	mcpHandler := mcpserver.NewHandler(mcpserver.Dependencies{
 		MasterKey:   deps.MasterKeyService,
+		ProxyTokens: deps.ProxyTokenService,
 		Proxy:       deps.TavilyProxy,
 		Stats:       deps.StatsService,
 		Stateless:   deps.Config.MCPStateless,
@@ -73,6 +74,13 @@ func NewRouter(deps Dependencies) http.Handler {
 		api.PUT("/keys/:id", func(c *gin.Context) { handleUpdateKey(c, deps, c.Param("id")) })
 		api.DELETE("/keys/:id", func(c *gin.Context) { handleDeleteKey(c, deps.KeyService, c.Param("id")) })
 
+		api.GET("/proxy-tokens", func(c *gin.Context) { handleListProxyTokens(c, deps.ProxyTokenService) })
+		api.POST("/proxy-tokens", func(c *gin.Context) { handleCreateProxyToken(c, deps.ProxyTokenService) })
+		api.GET("/proxy-tokens/:id/raw", func(c *gin.Context) { handleGetProxyTokenRaw(c, deps.ProxyTokenService, c.Param("id")) })
+		api.PUT("/proxy-tokens/:id", func(c *gin.Context) { handleUpdateProxyToken(c, deps.ProxyTokenService, c.Param("id")) })
+		api.DELETE("/proxy-tokens/:id", func(c *gin.Context) { handleDeleteProxyToken(c, deps.ProxyTokenService, c.Param("id")) })
+		api.POST("/proxy-tokens/:id/reset", func(c *gin.Context) { handleResetProxyToken(c, deps.ProxyTokenService, c.Param("id")) })
+
 		api.GET("/logs/status-codes", func(c *gin.Context) { handleLogStatusCodes(c, deps.LogService) })
 		api.GET("/logs", func(c *gin.Context) { handleListLogs(c, deps.LogService) })
 		api.DELETE("/logs", func(c *gin.Context) { handleClearLogs(c, deps.LogService) })
@@ -93,9 +101,31 @@ func NewRouter(deps Dependencies) http.Handler {
 		})
 
 		api.GET("/settings/proxy-key", func(c *gin.Context) {
+			// The legacy proxy token row is the source of truth once
+			// multi-token support is active; fall back to the settings
+			// value when it is not (or not yet migrated).
+			if deps.ProxyTokenService != nil {
+				if plain, err := deps.ProxyTokenService.GetLegacyPlain(c.Request.Context()); err == nil && plain != "" {
+					c.JSON(http.StatusOK, gin.H{"proxy_key": plain})
+					return
+				}
+			}
 			c.JSON(http.StatusOK, gin.H{"proxy_key": deps.MasterKeyService.GetProxy()})
 		})
 		api.POST("/settings/proxy-key/reset", func(c *gin.Context) {
+			// Rotate through the legacy token row when present so the
+			// settings value and the token row stay in sync.
+			if deps.ProxyTokenService != nil {
+				if legacy, err := deps.ProxyTokenService.GetLegacy(c.Request.Context()); err == nil && legacy != nil {
+					_, plain, err := deps.ProxyTokenService.Reset(c.Request.Context(), legacy.ID)
+					if err != nil {
+						c.JSON(http.StatusInternalServerError, gin.H{"error": "reset_failed"})
+						return
+					}
+					c.JSON(http.StatusOK, gin.H{"proxy_key": plain})
+					return
+				}
+			}
 			newKey, err := deps.MasterKeyService.ResetProxy(c.Request.Context())
 			if err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "reset_failed"})
@@ -153,9 +183,10 @@ func NewRouter(deps Dependencies) http.Handler {
 		apiKeyFromBody, sanitizedBody := stripAPIKeyFromJSON(body)
 
 		hasCredential := authHeaderToken != "" || apiKeyFromBody != ""
-		if deps.MasterKeyService.AuthenticateProxy(authHeaderToken) || deps.MasterKeyService.AuthenticateProxy(apiKeyFromBody) {
+		isAdmin, tokenID, ok := resolveProxyCredential(c.Request.Context(), deps.ProxyTokenService, deps.MasterKeyService, authHeaderToken, apiKeyFromBody)
+		if ok {
 			authLimiter.Success(c.ClientIP())
-			handleProxy(c, deps.TavilyProxy, sanitizedBody, sanitizedQuery)
+			handleProxy(c, deps.TavilyProxy, sanitizedBody, sanitizedQuery, tokenID, isAdmin)
 			return
 		}
 		if hasCredential {
@@ -199,6 +230,37 @@ func masterAuthMiddleware(master *services.MasterKeyService, limiter *services.A
 
 func respondUnauthorized(c *gin.Context) {
 	c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+}
+
+// resolveProxyCredential maps a presented credential (header first,
+// then a body api_key) to the admin key or one proxy token. With a
+// ProxyTokenService it resolves through the token table (admin is a
+// superset); without one it falls back to the legacy boolean check.
+// ok=false means no candidate credential matched.
+func resolveProxyCredential(ctx context.Context, svc *services.ProxyTokenService, master *services.MasterKeyService, candidates ...string) (isAdmin bool, tokenID *uint, ok bool) {
+	for _, tok := range candidates {
+		if tok == "" {
+			continue
+		}
+		if svc == nil {
+			if master.AuthenticateProxy(tok) {
+				return master.Authenticate(tok), nil, true
+			}
+			continue
+		}
+		res, err := svc.Resolve(ctx, tok)
+		if err != nil {
+			continue
+		}
+		if res.IsAdmin {
+			return true, nil, true
+		}
+		if res.Token != nil {
+			id := res.Token.ID
+			return false, &id, true
+		}
+	}
+	return false, nil, false
 }
 
 func parseBearerToken(authHeader string) string {
@@ -781,15 +843,17 @@ func handleMetrics(c *gin.Context, deps Dependencies) {
 	c.JSON(http.StatusOK, out)
 }
 
-func handleProxy(c *gin.Context, proxy *services.TavilyProxy, body []byte, rawQuery string) {
+func handleProxy(c *gin.Context, proxy *services.TavilyProxy, body []byte, rawQuery string, tokenID *uint, isAdmin bool) {
 	resp, err := proxy.Do(c.Request.Context(), services.ProxyRequest{
-		Method:      c.Request.Method,
-		Path:        c.Request.URL.Path,
-		RawQuery:    rawQuery,
-		Headers:     c.Request.Header.Clone(),
-		Body:        body,
-		ClientIP:    c.ClientIP(),
-		ContentType: c.GetHeader("Content-Type"),
+		Method:          c.Request.Method,
+		Path:            c.Request.URL.Path,
+		RawQuery:        rawQuery,
+		Headers:         c.Request.Header.Clone(),
+		Body:            body,
+		ClientIP:        c.ClientIP(),
+		ContentType:     c.GetHeader("Content-Type"),
+		ProxyTokenID:    tokenID,
+		ProxyTokenAdmin: isAdmin,
 	})
 	if err != nil {
 		if errors.Is(err, services.ErrNoAvailableKeys) {
@@ -797,6 +861,18 @@ func handleProxy(c *gin.Context, proxy *services.TavilyProxy, body []byte, rawQu
 				"error":   "no_available_keys",
 				"message": "No active Tavily API keys with remaining quota.",
 			})
+			return
+		}
+		if errors.Is(err, services.ErrProxyTokenQuotaExceeded) {
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "proxy_token_quota_exceeded"})
+			return
+		}
+		if errors.Is(err, services.ErrProxyTokenExpired) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "proxy_token_expired"})
+			return
+		}
+		if errors.Is(err, services.ErrProxyTokenInactive) || errors.Is(err, services.ErrProxyTokenNotFound) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
 		c.JSON(http.StatusBadGateway, gin.H{"error": "upstream_error"})

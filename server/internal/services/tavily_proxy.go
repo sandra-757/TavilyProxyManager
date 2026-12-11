@@ -35,6 +35,9 @@ type TavilyProxy struct {
 	logs     *LogService
 	stats    *StatsService
 	logger   *slog.Logger
+	// proxyTokens enforces per-token quota/expiry. Nil means no
+	// per-token accounting (tests and the pre-multi-token path).
+	proxyTokens *ProxyTokenService
 }
 
 type ProxyRequest struct {
@@ -45,6 +48,12 @@ type ProxyRequest struct {
 	Body        []byte
 	ClientIP    string
 	ContentType string
+	// ProxyTokenID identifies the proxy token that authorised this
+	// request (nil for the admin key or for callers without per-token
+	// accounting). ProxyTokenAdmin marks the admin key, which is
+	// unmetered.
+	ProxyTokenID    *uint
+	ProxyTokenAdmin bool
 }
 
 type ProxyResponse struct {
@@ -129,6 +138,15 @@ func (p *TavilyProxy) WithCache(cache *CacheService) *TavilyProxy {
 	return p
 }
 
+// WithProxyTokens enables per-token quota/expiry enforcement and
+// accounting. Counted exactly once per Do call, before cache lookup
+// and before pool-key retries, so cache hits count and internal
+// retries do not.
+func (p *TavilyProxy) WithProxyTokens(svc *ProxyTokenService) *TavilyProxy {
+	p.proxyTokens = svc
+	return p
+}
+
 func (p *TavilyProxy) isRequestLoggingEnabled(ctx context.Context) bool {
 	if p.settings == nil {
 		return true
@@ -145,6 +163,14 @@ func (p *TavilyProxy) Do(ctx context.Context, req ProxyRequest) (ProxyResponse, 
 
 	proxyReqID := uuid.NewString()
 	startTime := time.Now()
+
+	// Per-token accounting: exactly once per client request, before
+	// cache lookup and pool-key failover. The admin key is unmetered.
+	if p.proxyTokens != nil && req.ProxyTokenID != nil && !req.ProxyTokenAdmin {
+		if _, err := p.proxyTokens.CheckAndConsume(ctx, *req.ProxyTokenID); err != nil {
+			return ProxyResponse{}, err
+		}
+	}
 
 	p.logger.Info("proxy request started",
 		"request_id", proxyReqID,

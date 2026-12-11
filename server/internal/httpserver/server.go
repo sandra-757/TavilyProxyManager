@@ -14,20 +14,21 @@ import (
 )
 
 type Dependencies struct {
-	Config           config.Config
-	EmbeddedPublic   embed.FS
-	MasterKeyService *services.MasterKeyService
-	SettingsService  *services.SettingsService
-	KeyService       *services.KeyService
-	QuotaSyncService *services.QuotaSyncService
-	QuotaSyncJob     *services.QuotaSyncJobService
-	LogService       *services.LogService
-	StatsService     *services.StatsService
-	CacheService     *services.CacheService
-	TavilyProxy      *services.TavilyProxy
-	AuthLimiter      *services.AuthLimiter
-	Database         *gorm.DB
-	Logger           *slog.Logger
+	Config            config.Config
+	EmbeddedPublic    embed.FS
+	MasterKeyService  *services.MasterKeyService
+	ProxyTokenService *services.ProxyTokenService
+	SettingsService   *services.SettingsService
+	KeyService        *services.KeyService
+	QuotaSyncService  *services.QuotaSyncService
+	QuotaSyncJob      *services.QuotaSyncJobService
+	LogService        *services.LogService
+	StatsService      *services.StatsService
+	CacheService      *services.CacheService
+	TavilyProxy       *services.TavilyProxy
+	AuthLimiter       *services.AuthLimiter
+	Database          *gorm.DB
+	Logger            *slog.Logger
 }
 
 func New(deps Dependencies) *http.Server {

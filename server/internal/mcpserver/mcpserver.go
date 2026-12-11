@@ -16,11 +16,25 @@ import (
 
 type Dependencies struct {
 	MasterKey   *services.MasterKeyService
+	ProxyTokens *services.ProxyTokenService
 	Proxy       *services.TavilyProxy
 	Stats       *services.StatsService
 	Stateless   bool
 	SessionTTL  time.Duration
 	AuthLimiter *services.AuthLimiter
+}
+
+// proxyTokenContextKey carries the resolved proxy credential through
+// the MCP SDK: the SDK passes the HTTP request context into tool-call
+// handlers (server.Connect(req.Context())), so a value set here by
+// the HTTP auth middleware is visible in every tool call of that
+// request. Counting therefore happens once per tool call, in
+// TavilyProxy.Do, exactly like the HTTP proxy surface.
+type proxyTokenContextKey struct{}
+
+type proxyTokenContext struct {
+	ID    *uint
+	Admin bool
 }
 
 func NewHandler(deps Dependencies) http.Handler {
@@ -74,12 +88,30 @@ func NewHandler(deps Dependencies) http.Handler {
 		token := parseBearerToken(r.Header.Get("Authorization"))
 		// MCP is part of the proxy surface: the proxy token works here,
 		// the admin token works everywhere.
-		if !deps.MasterKey.AuthenticateProxy(token) {
+		var tokID *uint
+		var isAdmin bool
+		if deps.ProxyTokens != nil {
+			res, err := deps.ProxyTokens.Resolve(r.Context(), token)
+			if err != nil {
+				deps.AuthLimiter.Fail(client)
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if res.IsAdmin {
+				isAdmin = true
+			} else if res.Token != nil {
+				id := res.Token.ID
+				tokID = &id
+			}
+		} else if !deps.MasterKey.AuthenticateProxy(token) {
 			deps.AuthLimiter.Fail(client)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
+		} else {
+			isAdmin = deps.MasterKey.Authenticate(token)
 		}
 		deps.AuthLimiter.Success(client)
+		r = r.WithContext(context.WithValue(r.Context(), proxyTokenContextKey{}, proxyTokenContext{ID: tokID, Admin: isAdmin}))
 		base.ServeHTTP(w, r)
 	})
 }
@@ -101,13 +133,16 @@ func addProxyTool(server *mcp.Server, proxy *services.TavilyProxy, tool *mcp.Too
 			headers.Set("Content-Type", "application/json")
 		}
 
+		tok, _ := ctx.Value(proxyTokenContextKey{}).(proxyTokenContext)
 		resp, err := proxy.Do(ctx, services.ProxyRequest{
-			Method:      method,
-			Path:        path,
-			Headers:     headers,
-			Body:        body,
-			ClientIP:    "mcp",
-			ContentType: "application/json",
+			Method:          method,
+			Path:            path,
+			Headers:         headers,
+			Body:            body,
+			ClientIP:        "mcp",
+			ContentType:     "application/json",
+			ProxyTokenID:    tok.ID,
+			ProxyTokenAdmin: tok.Admin,
 		})
 		if err != nil {
 			return &mcp.CallToolResult{

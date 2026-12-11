@@ -206,6 +206,20 @@ func (s *MasterKeyService) Reset(ctx context.Context) (string, error) {
 	return newKey, nil
 }
 
+// SetProxy stores an externally generated proxy value (used when the
+// legacy proxy token row is reset through ProxyTokenService, so the
+// settings value and the token row stay in sync). The value is never
+// logged.
+func (s *MasterKeyService) SetProxy(ctx context.Context, value string) error {
+	if err := s.db.WithContext(ctx).Save(&models.Setting{Key: proxyKeySettingKey, Value: s.encrypt(value)}).Error; err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.proxyKey = value
+	s.mu.Unlock()
+	return nil
+}
+
 func (s *MasterKeyService) ResetProxy(ctx context.Context) (string, error) {
 	newKey, err := s.resetOne(ctx, proxyKeySettingKey)
 	if err != nil {

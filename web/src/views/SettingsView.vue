@@ -59,50 +59,6 @@
 
 
       <n-gi>
-        <n-card :title="t('settings.proxyAuth.title')" class="settings-card">
-          <template #header-extra>
-            <n-icon :component="KeyOutline" size="20" />
-          </template>
-          <n-space vertical size="large">
-            <n-alert type="info" :show-icon="true" size="small">
-              {{ t("settings.proxyAuth.alert") }}
-            </n-alert>
-            <div>
-              <div class="field-label">{{ t("settings.proxyAuth.currentKey") }}</div>
-              <n-input-group>
-                <n-input
-                  :value="proxyKey"
-                  readonly
-                  type="password"
-                  show-password-on="mousedown"
-                  :placeholder="t('settings.proxyAuth.noKey')"
-                />
-                <n-button
-                  type="primary"
-                  ghost
-                  @click="copyProxy"
-                  :disabled="!proxyKey"
-                >
-                  <template #icon><n-icon :component="CopyOutline" /></template>
-                </n-button>
-              </n-input-group>
-            </div>
-            <n-popconfirm @positive-click="resetProxyKey">
-              <template #trigger>
-                <n-button block type="error" secondary>
-                  <template #icon
-                    ><n-icon :component="RefreshOutline"
-                  /></template>
-                  {{ t("settings.proxyAuth.reset") }}
-                </n-button>
-              </template>
-              {{ t("settings.proxyAuth.resetConfirm") }}
-            </n-popconfirm>
-          </n-space>
-        </n-card>
-      </n-gi>
-
-      <n-gi>
         <n-card :title="t('settings.autoSync.title')" class="settings-card">
           <template #header-extra>
             <n-icon :component="SyncOutline" size="20" />
@@ -308,15 +264,132 @@
         </n-card>
       </n-gi>
     </n-grid>
+
+    <n-card :title="t('settings.proxyTokens.title')" class="settings-card">
+      <template #header-extra>
+        <n-icon :component="KeyOutline" size="20" />
+      </template>
+      <n-space vertical size="large">
+        <n-alert type="info" :show-icon="true" size="small">
+          {{ t("settings.proxyTokens.alert") }}
+        </n-alert>
+        <n-alert
+          v-if="newTokenValue"
+          type="success"
+          :show-icon="true"
+          size="small"
+          closable
+          @close="newTokenValue = ''"
+        >
+          <div style="font-weight: 600; margin-bottom: 4px">
+            {{ t("settings.proxyTokens.once.title") }}
+          </div>
+          <div style="margin-bottom: 8px">
+            {{ t("settings.proxyTokens.once.alert") }}
+          </div>
+          <n-input-group>
+            <n-input
+              :value="newTokenValue"
+              readonly
+              type="password"
+              show-password-on="mousedown"
+            />
+            <n-button type="primary" ghost @click="copyNewToken">
+              <template #icon><n-icon :component="CopyOutline" /></template>
+            </n-button>
+          </n-input-group>
+        </n-alert>
+        <n-space justify="space-between" align="center">
+          <n-button type="primary" @click="openCreateToken">
+            <template #icon><n-icon :component="AddOutline" /></template>
+            {{ t("settings.proxyTokens.newToken") }}
+          </n-button>
+          <n-button quaternary @click="loadProxyTokens">
+            <template #icon><n-icon :component="RefreshOutline" /></template>
+          </n-button>
+        </n-space>
+        <n-data-table
+          :columns="proxyTokenColumns"
+          :data="proxyTokens"
+          :loading="loadingTokens"
+          :bordered="false"
+        />
+      </n-space>
+    </n-card>
+
+    <n-modal
+      v-model:show="showTokenForm"
+      preset="card"
+      :title="
+        editingToken
+          ? t('settings.proxyTokens.form.edit')
+          : t('settings.proxyTokens.form.create')
+      "
+      style="width: 520px"
+    >
+      <n-form :model="tokenForm" label-placement="top" size="medium">
+        <n-form-item :label="t('settings.proxyTokens.form.name')">
+          <n-input v-model:value="tokenForm.name" />
+        </n-form-item>
+        <n-form-item :label="t('settings.proxyTokens.form.quota')">
+          <n-input-number
+            v-model:value="tokenForm.quota_limit"
+            :min="0"
+            style="width: 100%"
+          />
+        </n-form-item>
+        <n-form-item :label="t('settings.proxyTokens.form.monthly')">
+          <n-space align="center">
+            <n-switch v-model:value="tokenForm.monthly_refresh" />
+            <span>{{
+              tokenForm.monthly_refresh
+                ? t("common.enabled")
+                : t("common.disabled")
+            }}</span>
+          </n-space>
+        </n-form-item>
+        <n-form-item :label="t('settings.proxyTokens.form.expires')">
+          <n-date-picker
+            v-model:value="tokenForm.expires_at_ms"
+            type="datetime"
+            clearable
+            style="width: 100%"
+          />
+        </n-form-item>
+        <n-form-item
+          v-if="editingToken"
+          :label="t('settings.proxyTokens.form.active')"
+        >
+          <n-space align="center">
+            <n-switch v-model:value="tokenForm.is_active" />
+            <span>{{
+              tokenForm.is_active ? t("common.enabled") : t("common.disabled")
+            }}</span>
+          </n-space>
+        </n-form-item>
+      </n-form>
+      <template #footer>
+        <n-space justify="end">
+          <n-button @click="showTokenForm = false">{{
+            t("common.cancel")
+          }}</n-button>
+          <n-button type="primary" :loading="savingToken" @click="saveTokenForm">
+            {{ t("settings.proxyTokens.form.save") }}
+          </n-button>
+        </n-space>
+      </template>
+    </n-modal>
   </n-space>
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { h, onMounted, ref } from "vue";
 import {
   NAlert,
   NButton,
   NCard,
+  NDataTable,
+  NDatePicker,
   NForm,
   NFormItem,
   NGi,
@@ -325,13 +398,19 @@ import {
   NInput,
   NInputGroup,
   NInputNumber,
+  NModal,
   NPopconfirm,
   NSpace,
   NSwitch,
+  NTag,
+  NTooltip,
   useMessage,
+  type DataTableColumns,
 } from "naive-ui";
 import {
+  AddOutline,
   CopyOutline,
+  CreateOutline,
   KeyOutline,
   LockClosedOutline,
   RefreshOutline,
@@ -346,8 +425,42 @@ import { locale, t } from "../i18n";
 const message = useMessage();
 const appVersion = __APP_VERSION__;
 const masterKey = ref("");
-const proxyKey = ref("");
 const savingAutoSync = ref(false);
+
+type ProxyTokenItem = {
+  id: number;
+  token: string;
+  name: string;
+  quota_limit: number;
+  monthly_refresh: boolean;
+  used_total: number;
+  used_period: number;
+  used_today: number;
+  expires_at: string | null;
+  is_active: boolean;
+  is_legacy: boolean;
+  created_at: string;
+};
+
+const proxyTokens = ref<ProxyTokenItem[]>([]);
+const loadingTokens = ref(false);
+const savingToken = ref(false);
+const newTokenValue = ref("");
+const showTokenForm = ref(false);
+const editingToken = ref<ProxyTokenItem | null>(null);
+const tokenForm = ref<{
+  name: string;
+  quota_limit: number;
+  monthly_refresh: boolean;
+  expires_at_ms: number | null;
+  is_active: boolean;
+}>({
+  name: "",
+  quota_limit: 0,
+  monthly_refresh: false,
+  expires_at_ms: null,
+  is_active: true,
+});
 const savingLogCleanup = ref(false);
 const savingCache = ref(false);
 
@@ -576,37 +689,311 @@ async function copy() {
   }
 }
 
-async function loadProxyKey() {
+async function loadProxyTokens() {
+  loadingTokens.value = true;
   try {
-    const { data } = await api.get<{ proxy_key: string }>(
-      "/api/settings/proxy-key"
+    const { data } = await api.get<{ items: ProxyTokenItem[] }>(
+      "/api/proxy-tokens"
     );
-    proxyKey.value = data.proxy_key;
+    proxyTokens.value = data.items;
   } catch (err: any) {
-    message.error(err?.response?.data?.error ?? t("settings.errors.loadProxyKey"));
+    message.error(
+      err?.response?.data?.error ?? t("settings.errors.loadProxyTokens")
+    );
+  } finally {
+    loadingTokens.value = false;
   }
 }
 
-async function copyProxy() {
+function openCreateToken() {
+  editingToken.value = null;
+  tokenForm.value = {
+    name: "",
+    quota_limit: 0,
+    monthly_refresh: false,
+    expires_at_ms: null,
+    is_active: true,
+  };
+  showTokenForm.value = true;
+}
+
+function openEditToken(row: ProxyTokenItem) {
+  editingToken.value = row;
+  tokenForm.value = {
+    name: row.name,
+    quota_limit: row.quota_limit,
+    monthly_refresh: row.monthly_refresh,
+    expires_at_ms: row.expires_at ? new Date(row.expires_at).getTime() : null,
+    is_active: row.is_active,
+  };
+  showTokenForm.value = true;
+}
+
+async function saveTokenForm() {
+  savingToken.value = true;
   try {
-    await writeClipboardText(proxyKey.value);
+    const payload = {
+      name: tokenForm.value.name,
+      quota_limit: tokenForm.value.quota_limit,
+      monthly_refresh: tokenForm.value.monthly_refresh,
+      expires_at: tokenForm.value.expires_at_ms
+        ? new Date(tokenForm.value.expires_at_ms).toISOString()
+        : "",
+    };
+    if (editingToken.value) {
+      await api.put(`/api/proxy-tokens/${editingToken.value.id}`, {
+        ...payload,
+        is_active: tokenForm.value.is_active,
+      });
+      message.success(t("settings.messages.proxyTokenUpdated"));
+    } else {
+      const { data } = await api.post<{
+        item: ProxyTokenItem;
+        token: string;
+      }>("/api/proxy-tokens", payload);
+      newTokenValue.value = data.token;
+      message.success(t("settings.messages.proxyTokenCreated"));
+    }
+    showTokenForm.value = false;
+    await loadProxyTokens();
+  } catch (err: any) {
+    message.error(err?.response?.data?.error ?? t("common.saveFailed"));
+  } finally {
+    savingToken.value = false;
+  }
+}
+
+async function copyTokenValue(row: ProxyTokenItem) {
+  try {
+    const { data } = await api.get<{ token: string }>(
+      `/api/proxy-tokens/${row.id}/raw`
+    );
+    await writeClipboardText(data.token);
     message.success(t("common.copiedToClipboard"));
   } catch {
     message.error(t("common.copyFailed"));
   }
 }
 
-async function resetProxyKey() {
+async function copyNewToken() {
   try {
-    const { data } = await api.post<{ proxy_key: string }>(
-      "/api/settings/proxy-key/reset"
+    await writeClipboardText(newTokenValue.value);
+    message.success(t("common.copiedToClipboard"));
+  } catch {
+    message.error(t("common.copyFailed"));
+  }
+}
+
+async function resetToken(row: ProxyTokenItem) {
+  try {
+    const { data } = await api.post<{ token: string }>(
+      `/api/proxy-tokens/${row.id}/reset`
     );
-    proxyKey.value = data.proxy_key;
-    message.success(t("settings.messages.proxyKeyReset"));
+    newTokenValue.value = data.token;
+    await loadProxyTokens();
+    message.success(t("settings.messages.proxyTokenReset"));
   } catch (err: any) {
     message.error(err?.response?.data?.error ?? t("common.resetFailed"));
   }
 }
+
+async function deleteToken(row: ProxyTokenItem) {
+  try {
+    await api.delete(`/api/proxy-tokens/${row.id}`);
+    await loadProxyTokens();
+    message.success(t("settings.messages.proxyTokenDeleted"));
+  } catch (err: any) {
+    const code = err?.response?.data?.error;
+    message.error(
+      code === "cannot_delete_legacy"
+        ? t("settings.proxyTokens.cannotDeleteLegacy")
+        : code ?? t("common.deleteFailed")
+    );
+  }
+}
+
+async function toggleTokenActive(row: ProxyTokenItem, value: boolean) {
+  try {
+    await api.put(`/api/proxy-tokens/${row.id}`, { is_active: value });
+    await loadProxyTokens();
+  } catch (err: any) {
+    message.error(err?.response?.data?.error ?? t("common.updateFailed"));
+    await loadProxyTokens();
+  }
+}
+
+const proxyTokenColumns: DataTableColumns<ProxyTokenItem> = [
+  {
+    title: () => t("settings.proxyTokens.table.name"),
+    key: "name",
+    render: (row) =>
+      h(
+        NSpace,
+        { align: "center", size: "small" },
+        {
+          default: () => [
+            h("span", { style: "font-weight: 500" }, row.name),
+            row.is_legacy
+              ? h(
+                  NTag,
+                  { size: "tiny", type: "info", round: true, bordered: false },
+                  { default: () => t("settings.proxyTokens.legacy") }
+                )
+              : null,
+          ],
+        }
+      ),
+  },
+  {
+    title: () => t("settings.proxyTokens.table.token"),
+    key: "token",
+    render: (row) =>
+      h(
+        NSpace,
+        { align: "center", size: "small" },
+        {
+          default: () => [
+            h("code", { class: "key-code" }, row.token),
+            h(
+              NButton,
+              {
+                size: "tiny",
+                quaternary: true,
+                circle: true,
+                onClick: () => copyTokenValue(row),
+              },
+              { icon: () => h(NIcon, { component: CopyOutline }) }
+            ),
+          ],
+        }
+      ),
+  },
+  {
+    title: () => t("settings.proxyTokens.table.quota"),
+    key: "quota_limit",
+    align: "center",
+    render: (row) =>
+      row.quota_limit > 0 ? String(row.quota_limit) : t("settings.proxyTokens.unlimited"),
+  },
+  {
+    title: () => t("settings.proxyTokens.table.monthly"),
+    key: "monthly_refresh",
+    align: "center",
+    render: (row) =>
+      h(
+        NTag,
+        {
+          size: "small",
+          type: row.monthly_refresh ? "success" : "default",
+          bordered: false,
+        },
+        {
+          default: () =>
+            row.monthly_refresh ? t("common.enabled") : t("common.disabled"),
+        }
+      ),
+  },
+  {
+    title: () => t("settings.proxyTokens.table.usedToday"),
+    key: "used_today",
+    align: "center",
+    render: (row) => String(row.used_today),
+  },
+  {
+    title: () => t("settings.proxyTokens.table.usedPeriod"),
+    key: "used_period",
+    align: "center",
+    render: (row) => String(row.used_period),
+  },
+  {
+    title: () => t("settings.proxyTokens.table.usedTotal"),
+    key: "used_total",
+    align: "center",
+    render: (row) => String(row.used_total),
+  },
+  {
+    title: () => t("settings.proxyTokens.table.expires"),
+    key: "expires_at",
+    render: (row) =>
+      row.expires_at
+        ? formatDate(row.expires_at)
+        : t("settings.proxyTokens.noExpiry"),
+  },
+  {
+    title: () => t("settings.proxyTokens.table.status"),
+    key: "is_active",
+    align: "center",
+    render: (row) =>
+      h(NSwitch, {
+        size: "small",
+        value: row.is_active,
+        onUpdateValue: (v: boolean) => toggleTokenActive(row, v),
+      }),
+  },
+  {
+    title: () => t("settings.proxyTokens.table.actions"),
+    key: "actions",
+    align: "right",
+    render: (row) =>
+      h(
+        NSpace,
+        { size: "small", justify: "end" },
+        {
+          default: () => [
+            h(
+              NTooltip,
+              {},
+              {
+                trigger: () =>
+                  h(
+                    NButton,
+                    {
+                      size: "small",
+                      quaternary: true,
+                      circle: true,
+                      onClick: () => openEditToken(row),
+                    },
+                    { icon: () => h(NIcon, { component: CreateOutline }) }
+                  ),
+                default: () => t("settings.proxyTokens.form.edit"),
+              }
+            ),
+            h(
+              NPopconfirm,
+              { onPositiveClick: () => resetToken(row) },
+              {
+                trigger: () =>
+                  h(
+                    NButton,
+                    { size: "small", quaternary: true, circle: true },
+                    { icon: () => h(NIcon, { component: RefreshOutline }) }
+                  ),
+                default: () => t("settings.proxyTokens.resetConfirm"),
+              }
+            ),
+            h(
+              NPopconfirm,
+              { onPositiveClick: () => deleteToken(row) },
+              {
+                trigger: () =>
+                  h(
+                    NButton,
+                    {
+                      size: "small",
+                      quaternary: true,
+                      circle: true,
+                      disabled: row.is_legacy,
+                    },
+                    { icon: () => h(NIcon, { component: TrashOutline }) }
+                  ),
+                default: () => t("settings.proxyTokens.deleteConfirm"),
+              }
+            ),
+          ],
+        }
+      ),
+  },
+];
 
 async function resetKey() {
   try {
@@ -623,7 +1010,7 @@ async function resetKey() {
 
 onMounted(async () => {
   await load();
-  await loadProxyKey();
+  await loadProxyTokens();
   await loadAutoSync();
   await loadLogCleanup();
   await loadCache();
