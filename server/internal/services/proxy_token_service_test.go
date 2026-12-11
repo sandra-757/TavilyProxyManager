@@ -223,6 +223,152 @@ func TestProxyToken_MonthlyAndDailyRollover(t *testing.T) {
 	}
 }
 
+func TestProxyToken_FlipMonthlyRefreshPreservesCurrentMonth(t *testing.T) {
+	svc, _, cleanup := testProxyTokenService(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Freeze "now" so the month is deterministic.
+	fixed := time.Date(2026, 12, 11, 10, 0, 0, 0, svc.loc)
+	svc.nowFn = func() time.Time { return fixed }
+
+	_, plain, err := svc.Create(ctx, "flip", 100, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.Resolve(ctx, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := res.Token.ID
+	for i := 0; i < 2; i++ {
+		if _, err := svc.CheckAndConsume(ctx, id); err != nil {
+			t.Fatalf("consume %d: %v", i+1, err)
+		}
+	}
+	// Flip monthly refresh on: the period must keep this month's
+	// usage (2), not reset to 0 -- the old bug.
+	on := true
+	if _, err := svc.Update(ctx, id, ProxyTokenUpdate{MonthlyRefresh: &on}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UsedPeriod != 2 || got.UsedTotal != 2 || got.UsedToday != 2 || got.UsedMonth != 2 {
+		t.Fatalf("after flip on: total=%d period=%d today=%d month=%d", got.UsedTotal, got.UsedPeriod, got.UsedToday, got.UsedMonth)
+	}
+	if got.PeriodKey != "2026-12" || got.MonthKey != "2026-12" {
+		t.Fatalf("keys after flip on: period=%q month=%q", got.PeriodKey, got.MonthKey)
+	}
+	if _, err := svc.CheckAndConsume(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = svc.Get(ctx, id)
+	if got.UsedPeriod != 3 || got.UsedTotal != 3 || got.UsedToday != 3 || got.UsedMonth != 3 {
+		t.Fatalf("after 3rd consume: total=%d period=%d today=%d month=%d", got.UsedTotal, got.UsedPeriod, got.UsedToday, got.UsedMonth)
+	}
+	// Flip off: the period becomes the lifetime total.
+	off := false
+	if _, err := svc.Update(ctx, id, ProxyTokenUpdate{MonthlyRefresh: &off}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = svc.Get(ctx, id)
+	if got.PeriodKey != "lifetime" || got.UsedPeriod != got.UsedTotal {
+		t.Fatalf("after flip off: period_key=%q period=%d total=%d", got.PeriodKey, got.UsedPeriod, got.UsedTotal)
+	}
+	// Flip on again: the period is restored from the tracked month
+	// usage, not from 0.
+	if _, err := svc.Update(ctx, id, ProxyTokenUpdate{MonthlyRefresh: &on}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = svc.Get(ctx, id)
+	if got.UsedPeriod != 3 || got.UsedMonth != 3 {
+		t.Fatalf("after flip on again: period=%d month=%d want 3", got.UsedPeriod, got.UsedMonth)
+	}
+	// Next month: both the period and the month counter roll over.
+	svc.nowFn = func() time.Time { return time.Date(2027, 1, 5, 10, 0, 0, 0, svc.loc) }
+	if _, err := svc.CheckAndConsume(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = svc.Get(ctx, id)
+	if got.UsedTotal != 4 || got.UsedPeriod != 1 || got.UsedToday != 1 || got.UsedMonth != 1 {
+		t.Fatalf("after month rollover: total=%d period=%d today=%d month=%d", got.UsedTotal, got.UsedPeriod, got.UsedToday, got.UsedMonth)
+	}
+	if got.PeriodKey != "2027-01" || got.MonthKey != "2027-01" {
+		t.Fatalf("keys after rollover: period=%q month=%q", got.PeriodKey, got.MonthKey)
+	}
+}
+
+func TestProxyToken_BackfillMonthCounters(t *testing.T) {
+	svc, _, cleanup := testProxyTokenService(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	fixed := time.Date(2026, 12, 11, 10, 0, 0, 0, svc.loc)
+	svc.nowFn = func() time.Time { return fixed }
+
+	// A token created this month, used twice, then rewritten as an
+	// old-binary row (empty month columns) with its period counter
+	// reset to 0 by the old flip bug. Backfill must restore both
+	// from the lifetime total.
+	_, plain, err := svc.Create(ctx, "this-month", 0, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.Resolve(ctx, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := svc.CheckAndConsume(ctx, res.Token.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := svc.db.WithContext(ctx).Exec(
+		"UPDATE proxy_tokens SET created_at='2026-12-11 10:00:00+00:00', month_key='', used_month=0, used_period=0 WHERE id = ?", res.Token.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	// A token created last month: only today's usage (none) is known
+	// to be in this month, so the backfill is conservatively 0.
+	_, plain2, err := svc.Create(ctx, "old", 0, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2, err := svc.Resolve(ctx, plain2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.db.WithContext(ctx).Exec(
+		"UPDATE proxy_tokens SET created_at='2026-11-05 00:00:00+00:00', month_key='', used_month=0, used_total=5, used_today=0, today_key='2026-11-30', used_period=5, period_key='2026-12' WHERE id = ?", res2.Token.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	n, err := svc.BackfillMonthCounters(ctx)
+	if err != nil || n != 2 {
+		t.Fatalf("backfill: n=%d err=%v", n, err)
+	}
+	got, err := svc.Get(ctx, res.Token.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UsedMonth != 2 || got.UsedPeriod != 2 || got.MonthKey != "2026-12" {
+		t.Fatalf("this-month backfill: month=%d period=%d month_key=%q", got.UsedMonth, got.UsedPeriod, got.MonthKey)
+	}
+	got2, err := svc.Get(ctx, res2.Token.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.UsedMonth != 0 || got2.UsedPeriod != 0 {
+		t.Fatalf("old-token backfill: month=%d period=%d want 0", got2.UsedMonth, got2.UsedPeriod)
+	}
+	// Second backfill is a no-op: month keys are filled now.
+	n, err = svc.BackfillMonthCounters(ctx)
+	if err != nil || n != 0 {
+		t.Fatalf("second backfill: n=%d err=%v", n, err)
+	}
+}
+
 func TestProxyToken_ResetAndDelete(t *testing.T) {
 	svc, master, cleanup := testProxyTokenService(t)
 	defer cleanup()

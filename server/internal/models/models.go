@@ -47,6 +47,10 @@ type RequestStat struct {
 // optional expiry and a monthly-refresh switch. The token value itself
 // is stored encrypted at rest (same secretbox cipher as API keys) and
 // is never returned in full except once, at creation/reset time.
+// UsedMonth/MonthKey track current-calendar-month usage independently
+// of MonthlyRefresh, so flipping the switch on mid-month can restore
+// the period counter from the month's actual usage instead of
+// resetting it to 0.
 type ProxyToken struct {
 	ID             uint       `gorm:"primaryKey" json:"id"`
 	Token          string     `gorm:"not null" json:"-"`
@@ -56,6 +60,8 @@ type ProxyToken struct {
 	UsedTotal      int        `gorm:"not null;default:0" json:"used_total"`
 	UsedPeriod     int        `gorm:"not null;default:0" json:"used_period"`
 	UsedToday      int        `gorm:"not null;default:0" json:"used_today"`
+	UsedMonth      int        `gorm:"not null;default:0" json:"used_month"`
+	MonthKey       string     `gorm:"not null;default:''" json:"month_key"`
 	PeriodKey      string     `gorm:"not null;default:''" json:"period_key"`
 	TodayKey       string     `gorm:"not null;default:''" json:"today_key"`
 	ExpiresAt      *time.Time `json:"expires_at"`

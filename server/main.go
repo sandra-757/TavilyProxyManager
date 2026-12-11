@@ -106,6 +106,11 @@ func main() {
 	} else if migrated {
 		slogLogger.Info("migrated legacy proxy key into proxy_tokens")
 	}
+	if n, err := proxyTokenService.BackfillMonthCounters(context.Background()); err != nil {
+		slogLogger.Error("proxy token month-counter backfill failed", "err", err)
+	} else if n > 0 {
+		slogLogger.Info("backfilled proxy token month counters", "tokens", n)
+	}
 	keyService := services.NewKeyService(database, slogLogger).WithCipher(cipher)
 
 	if migrated, err := keyService.EncryptAllPlaintext(context.Background()); err != nil {

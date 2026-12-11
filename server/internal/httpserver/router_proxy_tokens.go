@@ -25,6 +25,7 @@ type proxyTokenDTO struct {
 	UsedTotal      int     `json:"used_total"`
 	UsedPeriod     int     `json:"used_period"`
 	UsedToday      int     `json:"used_today"`
+	UsedMonth      int     `json:"used_month"`
 	ExpiresAt      *string `json:"expires_at"`
 	IsActive       bool    `json:"is_active"`
 	IsLegacy       bool    `json:"is_legacy"`
@@ -46,6 +47,7 @@ func proxyTokenToDTO(t *models.ProxyToken) proxyTokenDTO {
 		UsedTotal:      t.UsedTotal,
 		UsedPeriod:     t.UsedPeriod,
 		UsedToday:      t.UsedToday,
+		UsedMonth:      t.UsedMonth,
 		ExpiresAt:      expires,
 		IsActive:       t.IsActive,
 		IsLegacy:       t.IsLegacy,

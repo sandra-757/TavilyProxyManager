@@ -58,6 +58,11 @@ type ResolvedProxyToken struct {
 //     but only when MonthlyRefresh is on; otherwise the period is the
 //     token's lifetime (PeriodKey "lifetime") and UsedPeriod tracks the
 //     lifetime total.
+//   - UsedMonth/MonthKey track current-calendar-month usage
+//     independently of MonthlyRefresh, so flipping the switch on
+//     mid-month restores UsedPeriod from the month's actual usage
+//     instead of resetting it to 0 (the old behaviour silently
+//     discarded this month's usage from the period counter).
 //   - QuotaLimit 0 means unlimited.
 type ProxyTokenService struct {
 	db     *gorm.DB
@@ -93,6 +98,65 @@ func (s *ProxyTokenService) now() time.Time {
 		return s.nowFn()
 	}
 	return time.Now()
+}
+
+// ensureMonthCounters rolls the independently tracked current-month
+// counter forward. It never discards a counter except at a real month
+// boundary. Rows written by older binaries have an empty MonthKey;
+// they are backfilled from what is known, and the approximation is
+// documented: a token created in the current month has all of its
+// lifetime usage in this month, otherwise only today's usage (if any)
+// is known to be in this month, and anything older is unknowable
+// from the counters alone, so it is counted as 0.
+func (s *ProxyTokenService) ensureMonthCounters(t *models.ProxyToken, now time.Time) {
+	monthKey := now.Format("2006-01")
+	todayKey := now.Format("2006-01-02")
+	if t.MonthKey == "" {
+		if t.CreatedAt.In(s.loc).Format("2006-01") == monthKey {
+			t.UsedMonth = t.UsedTotal
+		} else if t.TodayKey == todayKey {
+			t.UsedMonth = t.UsedToday
+		} else {
+			t.UsedMonth = 0
+		}
+		t.MonthKey = monthKey
+		return
+	}
+	if t.MonthKey != monthKey {
+		t.UsedMonth = 0
+		t.MonthKey = monthKey
+	}
+}
+
+// BackfillMonthCounters fills UsedMonth/MonthKey for rows written by
+// older binaries (MonthKey == "") and reconciles UsedPeriod with the
+// tracked month usage for monthly-refresh tokens whose period is the
+// current month -- that repairs counters left inconsistent by the old
+// flip behaviour, which reset UsedPeriod to 0. It returns how many
+// rows it changed.
+func (s *ProxyTokenService) BackfillMonthCounters(ctx context.Context) (int, error) {
+	var tokens []models.ProxyToken
+	if err := s.db.WithContext(ctx).Find(&tokens).Error; err != nil {
+		return 0, err
+	}
+	now := s.now().In(s.loc)
+	monthKey := now.Format("2006-01")
+	changed := 0
+	for i := range tokens {
+		t := &tokens[i]
+		if t.MonthKey != "" {
+			continue
+		}
+		s.ensureMonthCounters(t, now)
+		if t.MonthlyRefresh && t.PeriodKey == monthKey {
+			t.UsedPeriod = t.UsedMonth
+		}
+		if err := s.db.WithContext(ctx).Save(t).Error; err != nil {
+			return changed, err
+		}
+		changed++
+	}
+	return changed, nil
 }
 
 func (s *ProxyTokenService) encryptToken(plain string) string {
@@ -222,6 +286,8 @@ func (s *ProxyTokenService) MigrateLegacy(ctx context.Context) (bool, error) {
 		UsedTotal:      0,
 		UsedPeriod:     0,
 		UsedToday:      0,
+		UsedMonth:      0,
+		MonthKey:       now.Format("2006-01"),
 		PeriodKey:      "lifetime",
 		TodayKey:       now.Format("2006-01-02"),
 		IsActive:       true,
@@ -290,11 +356,17 @@ func (s *ProxyTokenService) CheckAndConsume(ctx context.Context, id uint) (*mode
 			result.UsedToday = 0
 			result.TodayKey = todayKey
 		}
+		s.ensureMonthCounters(&result, now)
 		if result.MonthlyRefresh {
 			periodKey := now.Format("2006-01")
 			if result.PeriodKey != periodKey {
 				result.UsedPeriod = 0
 				result.PeriodKey = periodKey
+			} else {
+				// The period counter must track the month's actual
+				// usage; reconcile rows left inconsistent by the
+				// old flip behaviour, which reset it to 0.
+				result.UsedPeriod = result.UsedMonth
 			}
 		} else if result.PeriodKey != "lifetime" {
 			result.PeriodKey = "lifetime"
@@ -312,6 +384,7 @@ func (s *ProxyTokenService) CheckAndConsume(ctx context.Context, id uint) (*mode
 		result.UsedTotal++
 		result.UsedPeriod++
 		result.UsedToday++
+		result.UsedMonth++
 		if err := tx.Save(&result).Error; err != nil {
 			return err
 		}
@@ -356,6 +429,8 @@ func (s *ProxyTokenService) Create(ctx context.Context, name string, quotaLimit 
 		UsedTotal:      0,
 		UsedPeriod:     0,
 		UsedToday:      0,
+		UsedMonth:      0,
+		MonthKey:       now.Format("2006-01"),
 		PeriodKey:      periodKey,
 		TodayKey:       now.Format("2006-01-02"),
 		ExpiresAt:      expiresAt,
@@ -371,8 +446,9 @@ func (s *ProxyTokenService) Create(ctx context.Context, name string, quotaLimit 
 }
 
 // Update edits a token's metadata. Changing MonthlyRefresh re-bases
-// the period counter: turning it on starts the current calendar
-// month at 0, turning it off makes the period the lifetime total.
+// the period counter: turning it on restores the period from the
+// current calendar month's tracked usage (never resets it to 0),
+// turning it off makes the period the lifetime total.
 func (s *ProxyTokenService) Update(ctx context.Context, id uint, upd ProxyTokenUpdate) (*models.ProxyToken, error) {
 	var token models.ProxyToken
 	if err := s.db.WithContext(ctx).First(&token, id).Error; err != nil {
@@ -390,9 +466,10 @@ func (s *ProxyTokenService) Update(ctx context.Context, id uint, upd ProxyTokenU
 	if upd.MonthlyRefresh != nil && *upd.MonthlyRefresh != token.MonthlyRefresh {
 		token.MonthlyRefresh = *upd.MonthlyRefresh
 		now := s.now().In(s.loc)
+		s.ensureMonthCounters(&token, now)
 		if token.MonthlyRefresh {
 			token.PeriodKey = now.Format("2006-01")
-			token.UsedPeriod = 0
+			token.UsedPeriod = token.UsedMonth
 		} else {
 			token.PeriodKey = "lifetime"
 			token.UsedPeriod = token.UsedTotal
